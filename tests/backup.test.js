@@ -21,7 +21,22 @@ test('backup rifiuta una sequenza turni alterata',()=>{
   const data=fixture();data.turns[0].sequence=2;
   assert.throws(()=>validateBackup(data),/alterato/);
 });
-test('backup rifiuta nomi duplicati',()=>{
+test('backup ammette omonimi con ID diversi (l’identità è l’ID)',()=>{
   const data=fixture();data.players.push({id:'another',name:'ada',createdAt:stamp});
+  const safe=validateBackup(data);
+  assert.deepEqual(safe.players.map(p=>p.id),['p','another']);
+  assert.deepEqual(safe.players[0].aliases,[]);
+});
+test('backup rifiuta ID giocatore duplicati',()=>{
+  const data=fixture();data.players.push({id:'p',name:'Bob',createdAt:stamp});
   assert.throws(()=>validateBackup(data),/duplicati/);
+});
+test('backup rifiuta alias che coincidono con un altro giocatore',()=>{
+  const data=fixture();data.schemaVersion=2;
+  data.players.push({id:'q',name:'Bob',createdAt:stamp,aliases:['p']});
+  assert.throws(()=>validateBackup(data),/Alias/);
+});
+test('backup di una versione futura rifiutato con messaggio chiaro',()=>{
+  const data=fixture();data.schemaVersion=3;
+  assert.throws(()=>validateBackup(data),/più recente/);
 });

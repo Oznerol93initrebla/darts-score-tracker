@@ -1,15 +1,25 @@
-import { evaluateTurn, computeStats } from './engine.js';
+import { evaluateTurn, computeStats, playerCode, normalizeDart } from './engine.js';
+import { parseDartLine, placeDart, settleDraft, removeLastDart, emptyDraft } from './input.js';
 import { getAllData, createMatch, saveDraft, commitTurn, undoLastTurn,
-  renamePlayer, replaceWithBackup, prepareArchiveMerge, importBackups } from './db.js';
+  renamePlayer, mergePlayers, replaceWithBackup, prepareArchiveMerge, importBackups } from './db.js';
 import { exportXlsx, exportBackup, selectMatchData } from './export.js';
 
-const state = {data:{players:[],matches:[],turns:[]},activeId:null,detailId:null,busy:false,view:'setup',selectedIds:new Set()};
+const state = {data:{players:[],matches:[],turns:[]},activeId:null,detailId:null,busy:false,view:'setup',selectedIds:new Set(),statsFilter:{initialScore:'all',checkout:'all'},draft:[null,null,null],draftKey:null,mult:1,editSlot:null};
 const $ = id => document.getElementById(id);
 const safe = value => String(value ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;')
   .replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 const date = iso => iso ? new Intl.DateTimeFormat('it-IT',{dateStyle:'short',timeStyle:'short'}).format(new Date(iso)) : '—';
 const fmt = value => new Intl.NumberFormat('it-IT',{maximumFractionDigits:2}).format(value);
-const playerName = id => state.data.players.find(p=>p.id===id)?.name ?? 'Giocatore sconosciuto';
+/** Nome a video; con omonimi aggiunge il codice breve derivato dall'ID. */
+const playerName = id => {
+  const player=state.data.players.find(p=>p.id===id);
+  if(!player)return 'Giocatore sconosciuto';
+  const key=player.name.toLocaleLowerCase('it');
+  const homonym=state.data.players.some(p=>p.id!==id&&p.name.toLocaleLowerCase('it')===key);
+  return homonym?`${player.name} · #${playerCode(id)}`:player.name;
+};
+const NEW_PLAYER='__new__';
+const sortedPlayers = () => [...state.data.players].sort((a,b)=>a.name.localeCompare(b.name,'it')||a.id.localeCompare(b.id));
 const activeMatch = () => state.data.matches.find(m=>m.id===state.activeId);
 function notify(message,error=false){
   const el=$('notification'); el.textContent=message; el.classList.toggle('error',error);el.hidden=false;
@@ -30,53 +40,105 @@ async function refresh(){
   state.selectedIds=new Set([...state.selectedIds].filter(id=>state.data.matches.some(m=>m.id===id)));
   renderSetupKnownNames();renderGame();renderHistory();renderStats();
 }
+/** Ogni giocatore si sceglie per ID dall'elenco, oppure si crea un profilo nuovo. */
 function setupPlayerFields(){
   const count=Number($('player-count').value);
-  const previous=[...document.querySelectorAll('[data-player-name]')].map(el=>el.value);
-  $('player-inputs').innerHTML=Array.from({length:count},(_,i)=>`
-    <div class="player-name"><span class="number-chip">${i+1}</span>
-      <label class="field">Giocatore ${i+1}
-        <input name="player-${i}" data-player-name type="text" maxlength="48" list="known-players"
-          autocomplete="off" placeholder="Nome giocatore" value="${safe(previous[i]||'')}" required />
-      </label></div>`).join('');
+  const previous=[...document.querySelectorAll('[data-player-slot]')].map(el=>({
+    choice:el.querySelector('[data-player-choice]').value,
+    name:el.querySelector('[data-player-name]').value}));
+  const known=sortedPlayers();
+  // Dopo l'avvio di una partita i nuovi profili diventano scelte esistenti (evita omonimi involontari).
+  const pending=state.pendingChoices;state.pendingChoices=null;
+  if(pending)pending.forEach((id,i)=>{previous[i]={choice:id,name:''};});
+  $('player-inputs').innerHTML=Array.from({length:count},(_,i)=>{
+    const prev=previous[i];
+    const choice=prev && (prev.choice===NEW_PLAYER || known.some(p=>p.id===prev.choice)) ? prev.choice : NEW_PLAYER;
+    const options=[`<option value="${NEW_PLAYER}" ${choice===NEW_PLAYER?'selected':''}>+ Nuovo giocatore</option>`,
+      ...known.map(p=>`<option value="${safe(p.id)}" ${choice===p.id?'selected':''}>${safe(p.name)} · #${playerCode(p.id)}</option>`)].join('');
+    return `<div class="player-name" data-player-slot="${i}"><span class="number-chip">${i+1}</span>
+      <div class="player-pick">
+        <label class="field">Giocatore ${i+1}
+          <select data-player-choice="${i}" aria-label="Giocatore ${i+1}">${options}</select></label>
+        <label class="field" ${choice===NEW_PLAYER?'':'hidden'}>Nome nuovo giocatore
+          <input name="player-${i}" data-player-name type="text" maxlength="48" autocomplete="off"
+            placeholder="Nome giocatore" value="${safe(prev?.name||'')}" ${choice===NEW_PLAYER?'required':''} /></label>
+      </div></div>`;
+  }).join('');
 }
-function renderSetupKnownNames(){
-  $('known-players').innerHTML=state.data.players.map(p=>`<option value="${safe(p.name)}"></option>`).join('');
+function readPlayerChoices(){
+  return [...document.querySelectorAll('[data-player-slot]')].map(el=>{
+    const choice=el.querySelector('[data-player-choice]').value;
+    return choice===NEW_PLAYER ? {name:el.querySelector('[data-player-name]').value} : {id:choice};
+  });
 }
+function renderSetupKnownNames(){ setupPlayerFields(); }
 function recentTurns(matchId){
   return state.data.turns.filter(t=>t.matchId===matchId).sort((a,b)=>b.sequence-a.sequence);
 }
-function dartFields(draft){
-  const opts=['<option value="">— Seleziona —</option>',
-    ...Array.from({length:20},(_,i)=>`<option value="${i+1}">${i+1}</option>`),
-    '<option value="B25">Bull esterno · 25</option>',
-    '<option value="B50">Bull interno · 50</option>',
-    '<option value="MISS">Fuori bersaglio · 0</option>'].join('');
-  return Array.from({length:3},(_,i)=>{
-    const d=draft[i];
-    const sector=d?.sector ?? '';
-    const mult=Number(d?.multiplier||1);
-    const extra=['B25','B50','MISS'].includes(sector);
-    const sectorOpts=opts.replace(`value="${sector}"`,`value="${sector}" selected`);
-    return `<div class="dart-row" data-dart-row="${i}">
-      <div class="dart-label">TIRO<br>${i+1}</div>
-      <label class="field">Settore<select data-dart-sector="${i}" aria-label="Settore tiro ${i+1}">${sectorOpts}</select></label>
-      <label class="field">Tipo<select data-dart-mult="${i}" aria-label="Moltiplicatore tiro ${i+1}" ${extra?'disabled':''}>
-        <option value="1" ${mult===1?'selected':''}>S</option><option value="2" ${mult===2?'selected':''}>D</option><option value="3" ${mult===3?'selected':''}>T</option>
-      </select></label>
-      <div class="dart-points" data-dart-points="${i}" aria-label="Punti tiro ${i+1}">—</div>
-    </div>`;
-  }).join('');
+const SECTOR_SPECIAL=['B25','B50','MISS'];
+const dartLabel=d=>d?normalizeDart(d).label:'';
+const dartPoints=d=>d?normalizeDart(d).points:null;
+const isTypingTarget=el=>el&&(el.tagName==='TEXTAREA'||el.tagName==='SELECT'||(el.tagName==='INPUT'&&!['checkbox','radio','button','submit'].includes(el.type))||el.isContentEditable);
+const currentPlayerScore=m=>m.scores[m.playerIds[m.currentPlayerIndex]];
+/** Allinea la bozza in memoria alla partita attiva (nuovo turno o partita diversa). */
+function syncDraft(match){
+  const key=match?`${match.id}:${match.turnCounter}`:null;
+  if(state.draftKey===key)return;
+  state.draftKey=key;state.mult=1;state.editSlot=null;
+  state.draft=match?(match.pendingDraft??emptyDraft()).map(d=>d?{sector:d.sector,multiplier:d.multiplier}:null):emptyDraft();
+  while(state.draft.length<3)state.draft.push(null);
+}
+function keypadHtml(){
+  const nums=Array.from({length:20},(_,i)=>`<button type="button" class="key key-num" data-key-sector="${i+1}">${i+1}</button>`).join('');
+  return `<div class="keypad" id="keypad">
+    <div class="mult-row" role="group" aria-label="Moltiplicatore del prossimo tiro">
+      <button type="button" class="key key-mult" data-key-mult="1" aria-pressed="true">Singolo</button>
+      <button type="button" class="key key-mult" data-key-mult="2" aria-pressed="false">Doppio</button>
+      <button type="button" class="key key-mult" data-key-mult="3" aria-pressed="false">Triplo</button>
+    </div>
+    <div class="num-grid">${nums}</div>
+    <div class="special-row">
+      <button type="button" class="key key-bull" data-key-sector="B25">25<small>Bull</small></button>
+      <button type="button" class="key key-bull" data-key-sector="B50">50<small>Bullseye</small></button>
+      <button type="button" class="key key-miss" data-key-sector="MISS">0<small>Fuori</small></button>
+      <button type="button" class="key key-back" id="key-back" aria-label="Cancella ultimo tiro">⌫</button>
+    </div></div>`;
+}
+function turnPanelHtml(match){
+  const playingId=match.playerIds[match.currentPlayerIndex];
+  const slots=[0,1,2].map(i=>`<button type="button" class="dart-slot" data-slot="${i}" aria-label="Tiro ${i+1}">
+      <span class="slot-n">TIRO ${i+1}</span><span class="slot-label" data-slot-label="${i}">—</span><span class="slot-pts" data-slot-pts="${i}"></span></button>`).join('');
+  return `<div class="panel turn-panel">
+    <div class="turn-title"><div><p class="turn-label">Tocca a</p><h3>${safe(playerName(playingId))}</h3></div>
+      <div class="turn-label">RESIDUO ${match.scores[playingId]} PT</div></div>
+    <div class="dart-slots" id="dart-slots">${slots}</div>
+    <div class="preview"><div><p class="subtle">Anteprima del turno</p><strong id="preview-result">—</strong></div>
+      <div id="preview-remaining" class="subtle" aria-live="polite"></div></div>
+    <div class="kbd-entry">
+      <label class="field" for="dart-code">Inserimento da tastiera</label>
+      <div class="kbd-row"><input id="dart-code" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false"
+        enterkeyhint="done" placeholder="es. T20 ↵  oppure  T20 T19 D16 ↵" aria-describedby="kbd-help" />
+        <span id="dart-code-hint" class="kbd-parse" aria-live="polite"></span></div>
+      <p id="kbd-help" class="kbd-help"><kbd>T20</kbd> triplo · <kbd>D16</kbd> doppio · <kbd>5</kbd> singolo · <kbd>25</kbd>/<kbd>50</kbd> bull · <kbd>0</kbd> fuori ·
+        <kbd>Invio</kbd> aggiunge o conferma il turno · <kbd>⌫</kbd> (campo vuoto) cancella l’ultimo tiro · <kbd>Esc</kbd> azzera · <kbd>Ctrl</kbd>+<kbd>Z</kbd> annulla</p>
+    </div>
+    ${keypadHtml()}
+    <div class="actions"><button type="button" class="btn btn-primary" id="confirm-turn">Conferma turno →</button>
+      <button type="button" class="btn btn-secondary" id="reset-darts">Azzera tiri</button></div>
+  </div>`;
 }
 function renderGame(){
   const match=activeMatch(), host=$('game-content');
+  const refocus=document.activeElement?.id==='dart-code';
   if (!match) {
+    syncDraft(null);
     $('game-mode').textContent='301 / 501';
     host.innerHTML=`<div class="panel empty"><h3>Nessuna partita selezionata</h3>
       <p>Inizia una nuova partita oppure riprendi un incontro dallo storico.</p>
       <button class="btn btn-primary" data-view="setup">Crea una partita</button></div>`;
     return;
   }
+  syncDraft(match);
   $('game-mode').textContent=`${match.initialScore} · ${match.checkout==='double'?'Double-out':'Straight-out'}`;
   $('game-kicker').textContent=match.status==='completed'?'PARTITA CONCLUSA':`TURNO ${match.turnCounter+1}`;
   const playingId=match.playerIds[match.currentPlayerIndex];
@@ -90,71 +152,146 @@ function renderGame(){
     ? `<div class="panel completed"><p class="eyebrow">GAME SHOT!</p><h3>Vince ${safe(playerName(match.winnerId))} 🎯</h3>
       <p class="subtle">Chiusura valida. La partita è salvata nello storico.</p></div>`
     : '';
-  const active=match.status==='in_progress' ? `<div class="panel turn-panel">
-    <div class="turn-title"><div><p class="turn-label">Tocca a</p><h3>${safe(playerName(playingId))}</h3></div>
-      <div class="turn-label">RESIDUO ${match.scores[playingId]} PT</div></div>
-    <div class="darts" id="dart-inputs">${dartFields(match.pendingDraft ?? [null,null,null])}</div>
-    <div class="preview"><div><p class="subtle">Anteprima del turno</p><strong id="preview-result">—</strong></div>
-      <div id="preview-remaining" class="subtle" aria-live="polite"></div></div>
-    <div class="actions"><button type="button" class="btn btn-primary" id="confirm-turn">Conferma turno →</button>
-      <button type="button" class="btn btn-secondary" id="reset-darts">Azzera tiri</button></div>
-  </div>` : '';
+  const active=match.status==='in_progress' ? turnPanelHtml(match) : '';
   const recentHtml=recent.length?`<div class="last-turns"><h3>Ultimi turni</h3><div class="recent-list">`+
     recent.slice(0,6).map(t=>`<div class="recent-item"><span>#${t.sequence} · ${safe(playerName(t.playerId))} · ${t.darts.map(d=>safe(d.label)).join(' / ')}</span>
     <strong>${t.bust?'BUST':t.win?'VITTORIA':`−${t.creditedPoints}`}</strong></div>`).join('')+`</div></div>`:'';
   host.innerHTML=`<div class="score-grid">${tiles}</div>${finished}${active}
     <div class="game-foot">${undo}<button type="button" class="btn btn-ghost" data-view="history">Storico partite ↗</button></div>${recentHtml}`;
-  if(match.status==='in_progress') updateDraftPreview(false);
+  if(match.status==='in_progress'){
+    updateTurnUI(false);
+    if(refocus)$('dart-code')?.focus();
+  }
 }
-function readDraftInputs(){
-  return Array.from({length:3},(_,i)=>{
-    const sector=document.querySelector(`[data-dart-sector="${i}"]`).value;
-    if(!sector)return null;
-    const multiplier=['B25','B50','MISS'].includes(sector) ? 1 : Number(document.querySelector(`[data-dart-mult="${i}"]`).value);
-    return {sector,multiplier};
-  });
-}
-function updateDraftPreview(shouldPersist=true){
+/** Aggiorna caselle, tastierino e anteprima senza ricostruire il pannello (il focus resta dov'è). */
+function updateTurnUI(shouldPersist=true){
   const match=activeMatch();
-  if(!match||match.status!=='in_progress')return;
-  // Bull e MISS hanno moltiplicatore 1. Se un tiro termina il turno, quelli dopo sono cancellati.
+  if(!match||match.status!=='in_progress'||!$('dart-slots'))return;
+  let settled;
+  try { settled=settleDraft(currentPlayerScore(match),state.draft,match.checkout); }
+  catch(error){ notify(error.message,true); state.draft=emptyDraft(); settled=settleDraft(currentPlayerScore(match),state.draft,match.checkout); }
+  state.draft=settled.draft;
+  const result=settled.result;
+  if(state.editSlot!=null && state.draft[state.editSlot]==null)state.editSlot=null;
+  const nextSlot=state.editSlot ?? (result.complete?-1:state.draft.findIndex(d=>d==null));
   for(let i=0;i<3;i++){
-    const s=document.querySelector(`[data-dart-sector="${i}"]`);
-    const mult=document.querySelector(`[data-dart-mult="${i}"]`);
-    if(['B25','B50','MISS'].includes(s.value)){mult.value='1';mult.disabled=true;}
-    else mult.disabled=false;
+    const d=state.draft[i];
+    const slot=document.querySelector(`[data-slot="${i}"]`);
+    slot.classList.toggle('filled',!!d);
+    slot.classList.toggle('next',i===nextSlot);
+    slot.classList.toggle('editing',i===state.editSlot);
+    slot.classList.toggle('inactive',!d && result.complete);
+    slot.disabled=!d;
+    slot.setAttribute('aria-label',d?`Tiro ${i+1}: ${dartLabel(d)}, ${dartPoints(d)} punti. Tocca per correggere`:`Tiro ${i+1}: vuoto`);
+    document.querySelector(`[data-slot-label="${i}"]`).textContent=d?dartLabel(d):(i===nextSlot?'…':'—');
+    document.querySelector(`[data-slot-pts="${i}"]`).textContent=d?`${dartPoints(d)} pt`:'';
   }
-  const inputs=readDraftInputs();
-  let result;
-  try { result=evaluateTurn(match.scores[match.playerIds[match.currentPlayerIndex]],inputs,match.checkout); }
-  catch(error){ notify(error.message,true); $('confirm-turn').disabled=true; return; }
-  if(result.complete && result.dartCount<3){
-    for(let i=result.dartCount;i<3;i++){
-      document.querySelector(`[data-dart-sector="${i}"]`).value='';
-      document.querySelector(`[data-dart-mult="${i}"]`).value='1';
-    }
-  }
-  for(let i=0;i<3;i++){
-    const sector=document.querySelector(`[data-dart-sector="${i}"]`);
-    const mult=document.querySelector(`[data-dart-mult="${i}"]`);
-    const row=sector.closest('[data-dart-row]');
-    const disabled=result.complete && i>=result.dartCount;
-    sector.disabled=disabled;
-    mult.disabled=disabled||['B25','B50','MISS'].includes(sector.value);
-    row.classList.toggle('inactive',disabled);
-    const dart=result.darts[i];
-    document.querySelector(`[data-dart-points="${i}"]`).textContent=dart?String(dart.points):'—';
-  }
+  const locked=result.complete && state.editSlot==null;
+  document.querySelectorAll('#keypad [data-key-sector]').forEach(b=>{
+    b.disabled=locked;
+  });
+  document.querySelectorAll('#keypad [data-key-mult]').forEach(b=>{
+    const on=Number(b.dataset.keyMult)===state.mult;
+    b.setAttribute('aria-pressed',String(on));b.disabled=locked;
+  });
+  $('key-back').disabled=!state.draft.some(Boolean);
+  $('keypad').dataset.mult=String(state.mult);
   const score=$('preview-result'),remaining=$('preview-remaining');
   score.className='';
   if(result.bust){score.textContent='BUST · 0 punti';score.className='bust';}
   else if(result.win){score.textContent='GAME SHOT!';score.className='win';}
   else score.textContent=`${result.creditedPoints} punti`;
-  remaining.textContent=`Residuo: ${result.remainingScore} · ${result.complete?'Turno pronto per la conferma':`Mancano ${result.missingDarts} tiro/i`}`;
-  $('confirm-turn').disabled=!result.complete||state.busy;
+  remaining.textContent=`Residuo: ${result.remainingScore} · ${state.editSlot!=null?`Correggi il tiro ${state.editSlot+1}`:result.complete?'Turno pronto per la conferma':`Mancano ${result.missingDarts} tiro/i`}`;
+  const confirmBtn=$('confirm-turn');
+  confirmBtn.disabled=!result.complete||state.busy;
+  confirmBtn.classList.toggle('ready',result.complete);
   if(shouldPersist){
-    const fresh=readDraftInputs();
-    saveDraft(match.id,match.turnCounter,fresh).catch(e=>notify(`Bozza non salvata: ${e.message}`,true));
+    saveDraft(match.id,match.turnCounter,state.draft).catch(e=>notify(`Bozza non salvata: ${e.message}`,true));
+  }
+}
+/** Aggiunge (o corregge) un tiro tramite il motore: la validazione resta in engine.js. */
+function addDart(dart){
+  const match=activeMatch();
+  if(!match||match.status!=='in_progress'||state.busy)return false;
+  try {
+    const out=placeDart(currentPlayerScore(match),state.draft,dart,match.checkout,state.editSlot);
+    state.draft=out.draft;state.editSlot=null;state.mult=1;clearNotice();
+    updateTurnUI();
+    if(navigator.vibrate)try{navigator.vibrate(12);}catch{}
+    return true;
+  } catch(error){ notify(error.message,true); return false; }
+}
+function removeLast(){
+  if(state.editSlot!=null){state.editSlot=null;updateTurnUI(false);return;}
+  if(!state.draft.some(Boolean))return;
+  state.draft=removeLastDart(state.draft);state.mult=1;clearNotice();updateTurnUI();
+}
+function resetDarts(){
+  state.draft=emptyDraft();state.mult=1;state.editSlot=null;clearNotice();updateTurnUI();
+}
+async function confirmTurn(){
+  const m=activeMatch();if(!m||m.status!=='in_progress'||state.busy)return;
+  const result=evaluateTurn(currentPlayerScore(m),state.draft,m.checkout);
+  if(!result.complete){notify(`Mancano ${result.missingDarts} tiro/i: usa 0 per un tiro fuori bersaglio.`,true);return;}
+  state.busy=true;$('confirm-turn').disabled=true;
+  try {await commitTurn(m.id,m.turnCounter,state.draft);await refresh();clearNotice();}
+  catch(e){notify(e.message,true);$('confirm-turn')?.removeAttribute('disabled');}
+  finally{state.busy=false;}
+}
+async function undoTurn(){
+  const m=activeMatch();if(!m||!m.turnCounter||state.busy)return;
+  if(!confirm('Annullare l’ultimo turno confermato?'))return;
+  state.busy=true;
+  try {await undoLastTurn(m.id);state.draftKey=null;await refresh();notify('Ultimo turno annullato.');}
+  catch(e){notify(e.message,true);}finally{state.busy=false;}
+}
+/** Gestione del campo "Inserimento da tastiera". */
+function updateCodeHint(){
+  const input=$('dart-code'),hint=$('dart-code-hint');if(!input||!hint)return;
+  const text=input.value.trim();
+  hint.className='kbd-parse';
+  if(!text){hint.textContent='';return;}
+  try {
+    const darts=parseDartLine(text);
+    hint.textContent='→ '+darts.map(d=>`${dartLabel(d)} (${dartPoints(d)})`).join(' · ');
+  } catch { hint.textContent='?';hint.classList.add('invalid'); }
+}
+function submitCode(input){
+  const text=input.value.trim();
+  if(!text){confirmTurn().catch(e=>notify(e.message,true));return;}
+  let darts;
+  try { darts=parseDartLine(text); } catch(error){ notify(error.message,true); return; }
+  for(const d of darts){ if(!addDart(d))return; }
+  input.value='';updateCodeHint();
+}
+function handleGameKeydown(event){
+  if(state.view!=='game')return;
+  const match=activeMatch();if(!match||match.status!=='in_progress')return;
+  const inCode=event.target.id==='dart-code';
+  if(inCode){
+    if(event.key==='Enter'){event.preventDefault();submitCode(event.target);return;}
+    if(event.key==='Escape'){event.preventDefault();event.target.value='';updateCodeHint();resetDarts();return;}
+    if(event.key==='Backspace'&&!event.target.value){event.preventDefault();removeLast();return;}
+    if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='z'&&!event.target.value){
+      event.preventDefault();
+      if(state.draft.some(Boolean))removeLast();else undoTurn().catch(e=>notify(e.message,true));
+    }
+    return;
+  }
+  if(isTypingTarget(event.target)||event.altKey)return;
+  if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='z'){
+    event.preventDefault();
+    if(state.draft.some(Boolean))removeLast();else undoTurn().catch(e=>notify(e.message,true));
+    return;
+  }
+  if(event.ctrlKey||event.metaKey)return;
+  if(event.key==='Backspace'){event.preventDefault();removeLast();return;}
+  if(event.key==='Escape'){resetDarts();return;}
+  if(event.key==='Enter'&&!event.target.closest?.('button')){event.preventDefault();confirmTurn().catch(e=>notify(e.message,true));return;}
+  // Qualsiasi carattere utile porta il focus nel campo di inserimento.
+  if(event.key.length===1&&/[0-9sdtbmxSDTBMX]/.test(event.key)){
+    const input=$('dart-code');if(!input)return;
+    event.preventDefault();input.focus();input.value+=event.key;updateCodeHint();
   }
 }
 function updateSelectionStatus(){
@@ -192,28 +329,50 @@ function renderHistory(){
       </div>${detailHTML}</article>`;
   }).join('');
 }
+function statsFilterBar(){
+  const f=state.statsFilter;
+  return `<div class="panel stats-filter"><div class="form-grid">
+    <label class="field">Modalità<select data-stats-filter="initialScore">
+      ${[['all','Tutte'],['301','301'],['501','501']].map(([v,l])=>`<option value="${v}" ${String(f.initialScore)===v?'selected':''}>${l}</option>`).join('')}
+    </select></label>
+    <label class="field">Uscita<select data-stats-filter="checkout">
+      ${[['all','Tutte'],['double','Double-out'],['straight','Straight-out']].map(([v,l])=>`<option value="${v}" ${f.checkout===v?'selected':''}>${l}</option>`).join('')}
+    </select></label></div></div>`;
+}
 function renderStats(){
-  const stats=computeStats(state.data), host=$('stats-content');
-  if(!stats.length){host.innerHTML='<div class="panel empty"><h3>Ancora nessun giocatore</h3><p>Le statistiche appariranno qui.</p></div>';return;}
-  const completed=state.data.matches.filter(m=>m.status==='completed').length;
-  const overview=`<div class="panel archive-summary"><h3>Archivio complessivo</h3>
-    <p class="subtle">Partite registrate sul dispositivo, comprese quelle importate da JSON.</p>
+  const host=$('stats-content');
+  if(!state.data.players.length){host.innerHTML='<div class="panel empty"><h3>Ancora nessun giocatore</h3><p>Le statistiche appariranno qui.</p></div>';return;}
+  const f=state.statsFilter, filtered=f.initialScore!=='all'||f.checkout!=='all';
+  // Con un filtro attivo si mostrano solo i giocatori che hanno giocato in quella modalità.
+  const stats=computeStats(state.data,f).filter(s=>!filtered||s.played||s.turns);
+  const inFilter=m=>(f.initialScore==='all'||m.initialScore===Number(f.initialScore))&&(f.checkout==='all'||m.checkout===f.checkout);
+  const completed=state.data.matches.filter(m=>m.status==='completed'&&inFilter(m)).length;
+  const overview=`<div class="panel archive-summary"><h3>Archivio ${filtered?'filtrato':'complessivo'}</h3>
+    <p class="subtle">Statistiche per ID giocatore: gli omonimi restano separati finché non li unisci.</p>
     <div class="stat-grid">${statTile('Partite concluse',completed)}
-      ${statTile('Partite totali',state.data.matches.length)}
+      ${statTile('Partite totali',state.data.matches.filter(inFilter).length)}
       ${statTile('Giocatori',state.data.players.length)}</div></div>`;
-  host.innerHTML=overview+stats.map(s=>`<article class="player-stat">
-    <div class="stat-header"><h3>${safe(s.name)}</h3><span class="pill">${s.played} PARTITE</span></div>
+  const others=id=>sortedPlayers().filter(p=>p.id!==id);
+  const cards=stats.length?stats.map(s=>`<article class="player-stat">
+    <div class="stat-header"><div><h3>${safe(s.name)}</h3><p class="player-code">#${safe(s.code)}</p></div><span class="pill">${s.played} PARTITE</span></div>
     <div class="stat-grid">
       ${statTile('Vittorie',s.wins)}${statTile('Percentuale vittorie',fmt(s.winRate)+'%')}
       ${statTile('Media / 3 freccette',fmt(s.average3))}
       ${statTile('Media / turno',fmt(s.averageVisit))}${statTile('Miglior turno',s.bestTurn)}${statTile('Bust',s.busts)}
     </div><p class="stat-extras">Turni: ${s.turns} · Freccette: ${s.darts} · Punti accreditati: ${s.totalCredited}<br>
       Visite 100+: ${s.visits100} · 140+: ${s.visits140} · 180: ${s.visits180}</p>
+    <details class="profile-tools"><summary>Gestisci profilo</summary>
     <form data-rename-form="${safe(s.id)}" class="rename-form">
       <label class="field" for="rename-${safe(s.id)}" style="flex:1 1 180px">Rinomina giocatore
         <input id="rename-${safe(s.id)}" type="text" name="name" value="${safe(s.name)}" maxlength="48" required /></label>
       <button class="btn btn-ghost" type="submit" style="align-self:end">Salva nome</button></form>
-  </article>`).join('');
+    ${others(s.id).length?`<form data-merge-form="${safe(s.id)}" class="rename-form">
+      <label class="field" style="flex:1 1 180px">Unisci in questo profilo (stessa persona)
+        <select name="source">${others(s.id).map(p=>`<option value="${safe(p.id)}">${safe(p.name)} · #${playerCode(p.id)}</option>`).join('')}</select></label>
+      <button class="btn btn-ghost" type="submit" style="align-self:end">Unisci profili</button></form>`:''}
+    </details>
+  </article>`).join(''):'<div class="panel empty"><h3>Nessuna partita in questa modalità</h3></div>';
+  host.innerHTML=statsFilterBar()+overview+cards;
 }
 function statTile(name,value){return `<div class="stat-tile"><span class="stat-value">${safe(value)}</span><span class="stat-name">${safe(name)}</span></div>`;}
 async function handleClick(event){
@@ -241,38 +400,54 @@ async function handleClick(event){
   }
   if(event.target.closest('#import-trigger')){if(!state.busy)$('import-files').click();return;}
   if(event.target.closest('#restore-trigger')){if(!state.busy)$('backup-file').click();return;}
-  if(event.target.closest('#undo-turn')){
-    const m=activeMatch();if(!m||!m.turnCounter||state.busy)return;
-    if(!confirm('Annullare l’ultimo turno confermato?'))return;
-    state.busy=true;
-    try {await undoLastTurn(m.id);await refresh();notify('Ultimo turno annullato.');}
-    catch(e){notify(e.message,true);}finally{state.busy=false;}
+  if(event.target.closest('#undo-turn')){await undoTurn();return;}
+  const key=event.target.closest('#keypad [data-key-sector]');
+  if(key){
+    const sector=key.dataset.keySector;
+    // Bull e fuori bersaglio hanno valore fisso: il moltiplicatore non si applica.
+    addDart({sector,multiplier:SECTOR_SPECIAL.includes(sector)?1:state.mult});
     return;
   }
-  if(event.target.closest('#reset-darts')){
-    document.querySelectorAll('[data-dart-sector]').forEach(el=>{el.value='';el.disabled=false;});
-    document.querySelectorAll('[data-dart-mult]').forEach(el=>{el.value='1';el.disabled=false;});
-    updateDraftPreview();return;
+  const mult=event.target.closest('#keypad [data-key-mult]');
+  if(mult){
+    const value=Number(mult.dataset.keyMult);
+    state.mult=state.mult===value?1:value;updateTurnUI(false);return;
   }
-  if(event.target.closest('#confirm-turn')){
-    const m=activeMatch();if(!m||m.status!=='in_progress'||state.busy)return;
-    state.busy=true;$('confirm-turn').disabled=true;
-    try {await commitTurn(m.id,m.turnCounter,readDraftInputs());await refresh();clearNotice();}
-    catch(e){notify(e.message,true);$('confirm-turn')?.removeAttribute('disabled');}
-    finally{state.busy=false;}
+  if(event.target.closest('#key-back')){removeLast();return;}
+  const slot=event.target.closest('[data-slot]');
+  if(slot){
+    const i=Number(slot.dataset.slot);
+    if(state.draft[i]){state.editSlot=state.editSlot===i?null:i;state.mult=1;updateTurnUI(false);}
+    return;
   }
+  if(event.target.closest('#reset-darts')){resetDarts();return;}
+  if(event.target.closest('#confirm-turn')){await confirmTurn();}
 }
 async function handleSubmit(event){
   if(event.target.id==='new-match-form'){
     event.preventDefault();
     if(state.busy)return;
-    const names=[...document.querySelectorAll('[data-player-name]')].map(el=>el.value);
+    const players=readPlayerChoices();
+    const clash=players.filter(p=>p.name!=null).map(p=>p.name.trim().replace(/\s+/g,' '))
+      .filter(n=>state.data.players.some(x=>x.name.toLocaleLowerCase('it')===n.toLocaleLowerCase('it')));
+    if(clash.length && !confirm(`Esiste già un giocatore chiamato ${clash.join(', ')}.\nPer usare il suo storico sceglilo dall'elenco. Creare comunque un profilo nuovo (omonimo)?`))return;
     if(state.data.matches.some(m=>m.status==='in_progress') && !confirm('Ci sono partite in corso. La nuova partita non le cancellerà: potrai riprenderle dallo storico. Proseguire?'))return;
     state.busy=true;
     try {
-      const m=await createMatch({initialScore:Number($('initial-score').value),checkout:$('checkout').value,names});
-      state.activeId=m.id;await refresh();view('game');
+      const m=await createMatch({initialScore:Number($('initial-score').value),checkout:$('checkout').value,players});
+      state.activeId=m.id;state.pendingChoices=m.playerIds;await refresh();view('game');
     }catch(e){notify(e.message,true);}finally{state.busy=false;}
+    return;
+  }
+  const mergeForm=event.target.closest('[data-merge-form]');
+  if(mergeForm){
+    event.preventDefault();
+    if(state.busy)return;
+    const targetId=mergeForm.dataset.mergeForm, sourceId=mergeForm.elements.source.value;
+    if(!confirm(`Unire "${playerName(sourceId)}" in "${playerName(targetId)}"?\nPartite e statistiche passeranno a "${playerName(targetId)}". L'operazione non si può annullare: esegui prima un backup JSON.`))return;
+    state.busy=true;
+    try {const r=await mergePlayers(targetId,sourceId);await refresh();notify(`Profili uniti: ${r.matches} partite e ${r.turns} turni spostati.`);}
+    catch(e){notify(e.message,true);}finally{state.busy=false;}
     return;
   }
   const form=event.target.closest('[data-rename-form]');
@@ -304,7 +479,9 @@ async function importFiles(event){
     }
     // Mostra il risultato previsto, senza toccare IndexedDB.
     const preview=prepareArchiveMerge(state.data,backups).summary;
-    const message=`File: ${files.length}\nNuove partite: ${preview.newMatches}\nPartite aggiornate: ${preview.updatedMatches}\nGià presenti: ${preview.skippedMatches}\nNuovi giocatori: ${preview.newPlayers}\n\nConfermi l'importazione nello storico locale?`;
+    const dup=preview.possibleDuplicates.length
+      ? `\n\nOmonimi con ID diverso (restano separati, puoi unirli da Statistiche): ${preview.possibleDuplicates.join(', ')}` : '';
+    const message=`File: ${files.length}\nNuove partite: ${preview.newMatches}\nPartite aggiornate: ${preview.updatedMatches}\nGià presenti: ${preview.skippedMatches}\nNuovi giocatori: ${preview.newPlayers}${dup}\n\nConfermi l'importazione nello storico locale?`;
     if(!confirm(message))return;
     const summary=await importBackups(backups);
     await refresh();
@@ -350,14 +527,20 @@ async function init(){
       updateSelectionStatus();
     }
     if(event.target.id==='player-count')setupPlayerFields();
-    if(event.target.matches('[data-dart-sector], [data-dart-mult]')){
-      if(event.target.matches('[data-dart-sector]') && !event.target.value){
-        const i=Number(event.target.dataset.dartSector);
-        for(let n=i+1;n<3;n++)document.querySelector(`[data-dart-sector="${n}"]`).value='';
-      }
-      updateDraftPreview();
+    if(event.target.matches('[data-player-choice]')){
+      const slot=event.target.closest('[data-player-slot]');
+      const isNew=event.target.value===NEW_PLAYER;
+      const input=slot.querySelector('[data-player-name]');
+      input.closest('label').hidden=!isNew;input.required=isNew;
+      if(isNew)input.focus();
+    }
+    if(event.target.matches('[data-stats-filter]')){
+      state.statsFilter={...state.statsFilter,[event.target.dataset.statsFilter]:event.target.value};
+      renderStats();
     }
   });
+  document.addEventListener('input',event=>{if(event.target.id==='dart-code')updateCodeHint();});
+  document.addEventListener('keydown',handleGameKeydown);
   $('backup-file').addEventListener('change',restoreFile);
   $('import-files').addEventListener('change',importFiles);
   window.addEventListener('online',connection);window.addEventListener('offline',connection);

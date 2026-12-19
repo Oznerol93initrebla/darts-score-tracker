@@ -1,4 +1,4 @@
-import { computeStats } from './engine.js';
+import { computeStats, playerCode, MODE_SCORES, CHECKOUTS } from './engine.js';
 
 /** Scrittore XLSX minimale e autonomo: OOXML + ZIP (store) senza CDN né librerie esterne. */
 const enc = new TextEncoder();
@@ -134,10 +134,22 @@ export function buildWorkbook(data, matchId = null) {
   const players=data.players.filter(p=>!matchId || participants.has(p.id));
   const playerMap=new Map(data.players.map(p=>[p.id,p.name]));
   const gameMap=new Map(matches.map(m=>[m.id,m]));
-  const stats=computeStats({players,matches,turns:allTurns},matchId);
+  const statsData={players,matches,turns:allTurns};
+  const modeName=c=>c==='double'?'Double-out':'Straight-out';
+  // Una riga per giocatore per ogni combinazione modalità/uscita giocata, più il totale.
+  const statRows=[];
+  const combos=[{label:'Tutte',filter:{matchId}},
+    ...MODE_SCORES.flatMap(score=>CHECKOUTS.map(checkout=>({label:`${score} ${modeName(checkout)}`,filter:{matchId,initialScore:score,checkout}})))];
+  for (const combo of combos) {
+    for (const s of computeStats(statsData,combo.filter)) {
+      if (combo.label!=='Tutte' && !s.played) continue;
+      statRows.push([s.id,playerCode(s.id),s.name,combo.label,s.played,s.wins,round(s.winRate),s.turns,s.darts,s.totalCredited,
+        round(s.averageVisit),round(s.average3),s.bestTurn,s.busts,s.visits100,s.visits140,s.visits180]);
+    }
+  }
   const sheets = [
-    {name:'Giocatori',headers:['ID giocatore','Nome','Data creazione'],
-      rows:players.map(p=>[p.id,p.name,p.createdAt])},
+    {name:'Giocatori',headers:['ID giocatore','Codice','Nome','Data creazione','ID uniti (alias)'],
+      rows:players.map(p=>[p.id,playerCode(p.id),p.name,p.createdAt,(p.aliases||[]).join(', ')])},
     {name:'Partite',headers:['ID partita','Data inizio','Data fine','Modalità','Uscita','Stato','Partecipanti','Vincitore','Numero turni'],
       rows:matches.map(m=>[m.id,m.createdAt,m.endedAt||'',m.initialScore,m.checkout==='double'?'Double-out':'Straight-out',
         m.status==='completed'?'Conclusa':'In corso',m.playerIds.map(id=>playerMap.get(id)||id).join(', '),
@@ -148,9 +160,8 @@ export function buildWorkbook(data, matchId = null) {
     {name:'Tiri',headers:['ID partita','N. turno globale','Giocatore','N. freccetta','Settore','Moltiplicatore','Punti','Sigla'],
       rows:allTurns.flatMap(t=>t.darts.map((d,i)=>[t.matchId,t.sequence,playerMap.get(t.playerId)||'',i+1,
         d.sector,d.multiplier,d.points,d.label]))},
-    {name:'Statistiche',headers:['ID giocatore','Nome','Partite concluse','Vittorie','Vittorie %','Turni','Freccette','Punti accreditati','Media / turno','Media / 3 freccette','Miglior turno','Bust','100+','140+','180'],
-      rows:stats.map(s=>[s.id,s.name,s.played,s.wins,round(s.winRate),s.turns,s.darts,s.totalCredited,
-        round(s.averageVisit),round(s.average3),s.bestTurn,s.busts,s.visits100,s.visits140,s.visits180])},
+    {name:'Statistiche',headers:['ID giocatore','Codice','Nome','Modalità','Partite concluse','Vittorie','Vittorie %','Turni','Freccette','Punti accreditati','Media / turno','Media / 3 freccette','Miglior turno','Bust','100+','140+','180'],
+      rows:statRows},
   ];
   return xlsxBytes(sheets);
 }
@@ -170,7 +181,7 @@ export function exportXlsx(data, matchId = null) {
     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
 }
 export function exportBackup(data, selected = false) {
-  const payload={app:'Darts Score Tracker',schemaVersion:1,exportedAt:new Date().toISOString(),...data};
+  const payload={app:'Darts Score Tracker',schemaVersion:2,exportedAt:new Date().toISOString(),...data};
   const bytes=enc.encode(JSON.stringify(payload,null,2));
   downloadBytes(bytes,`darts_${selected?'selezionate':'backup_completo'}_${new Date().toISOString().slice(0,10)}.json`,'application/json');
 }

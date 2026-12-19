@@ -32,17 +32,17 @@ function fixture(id, pid, name, visits=[a,b]) {
     turns};
 }
 
-test('unisce molti backup e riconcilia un giocatore omonimo con ID differente',()=>{
+test('omonimi con ID differente restano profili distinti e sono segnalati',()=>{
   const one=fixture('match1','p1','Ada');
   const two=fixture('match2','p2','ada');
   const result=prepareArchiveMerge(empty,[one,two]);
   assert.equal(result.summary.newMatches,2);
-  assert.equal(result.summary.newPlayers,1);
-  assert.equal(result.data.players[0].name,'Ada');
-  assert.deepEqual(result.data.matches.map(m=>m.playerIds),[['p1'],['p1']]);
-  const s=computeStats(result.data)[0];
-  assert.equal(s.played,2);assert.equal(s.wins,2);assert.equal(s.average3,150.5);
-  validateBackup({app:'Darts Score Tracker',schemaVersion:1,...result.data});
+  assert.equal(result.summary.newPlayers,2);
+  assert.deepEqual(result.summary.possibleDuplicates,['ada']);
+  assert.deepEqual(result.data.matches.map(m=>m.playerIds),[['p1'],['p2']]);
+  const stats=computeStats(result.data);
+  assert.deepEqual(stats.map(s=>[s.id,s.played,s.wins]).sort(),[['p1',1,1],['p2',1,1]]);
+  validateBackup({app:'Darts Score Tracker',schemaVersion:2,...result.data});
 });
 
 test('reimportare lo stesso backup non aumenta le statistiche né modifica l’archivio',()=>{
@@ -92,25 +92,26 @@ test('una rinomina su ID già noto preserva il nome locale',()=>{
   assert.equal(data.players[0].name,'Ada');
 });
 
-test('unione rifiuta due giocatori distinti che diventerebbero lo stesso partecipante',()=>{
+test('unione rifiuta due ID che sono alias dello stesso profilo nella stessa partita',()=>{
   const current=prepareArchiveMerge(empty,[fixture('m1','p1','Ada')]).data;
-  // Il backup è coerente di per sé: p1 si chiama Maria ed è seguito da p3 Ada.
-  // Nell'archivio locale p1 è Ada, quindi entrambi si mapperebbero su p1.
-  const raw=fixture('m2','p1','Maria',[a]);
-  raw.players.push({id:'p3',name:'Ada',createdAt:started});
-  raw.matches[0].playerIds.push('p3');
-  raw.matches[0].scores.p3=301;
+  current.players[0].aliases=['p9'];
+  const raw=fixture('m2','p1','Ada',[a]);
+  raw.players.push({id:'p9',name:'Ada bis',createdAt:started});
+  raw.matches[0].playerIds.push('p9');
+  raw.matches[0].scores.p9=301;
   raw.matches[0].currentPlayerIndex=1;
   validateBackup(raw);
   assert.throws(()=>prepareArchiveMerge(current,[raw]),/stesso profilo/);
 });
 
-test('un ID importato da due backup resta lo stesso giocatore anche se nel secondo cambia nome',()=>{
+test('un alias noto riporta i backup successivi sul profilo unito anche se cambia nome',()=>{
   const base=prepareArchiveMerge(empty,[fixture('m0','canonical','Ada')]).data;
+  base.players[0].aliases=['alias'];
   const first=fixture('m1','alias','Ada');
   const second=fixture('m2','alias','Ada Rinomina');
   const result=prepareArchiveMerge(base,[first,second]);
   assert.equal(result.data.players.length,1);
+  assert.equal(result.data.players[0].name,'Ada');
   assert.deepEqual(result.data.matches.map(m=>m.playerIds[0]),['canonical','canonical','canonical']);
   assert.equal(result.summary.newPlayers,0);
 });

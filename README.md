@@ -1,4 +1,4 @@
-# Darts Score Tracker v1.0.2
+# Darts Score Tracker v1.1.0
 
 PWA **301 / 501** con HTML, CSS e JavaScript vanilla, da 1 a 8 giocatori, una sola leg, ingresso `straight-in`, uscita `straight-out` oppure `double-out`. I dati vengono salvati in **IndexedDB**; il file Excel `.xlsx` è prodotto direttamente in JavaScript, senza librerie CDN o pacchetti npm.
 
@@ -56,7 +56,7 @@ Apri **Storico → ＋ Importa JSON nello storico**, seleziona uno o più file `
 
 - Tutti i file devono essere nel formato `app: "Darts Score Tracker"`, `schemaVersion: 1`; la validazione ricalcola i punteggi e le regole delle partite, compresi i bust.
 - Le partite vengono identificate per **ID partita**: reimportare lo stesso file non raddoppia i conteggi.
-- I giocatori con lo stesso ID oppure con lo stesso nome (senza distinzione maiuscole/minuscole) sono associati allo stesso profilo. Il nome già presente nell'app resta quello visualizzato.
+- Dalla v1.1.0 i giocatori sono associati **solo per ID** (o alias di un profilo unito). Due omonimi con ID diverso restano profili distinti: l'anteprima d'importazione li segnala e si possono unire da *Statistiche → Gestisci profilo*. Il nome già presente nell'app resta quello visualizzato.
 - Se una partita importata contiene turni successivi a quelli già archiviati, viene aggiornata soltanto se i turni precedenti coincidono. Una copia più vecchia non sostituisce quella più recente.
 - Se due file hanno lo stesso ID partita ma turni/partecipanti incompatibili, l'intera operazione viene annullata senza modificare i dati.
 - Il salvataggio è **atomico**: un errore non produce un'importazione parziale. Nessuna partita preesistente viene cancellata e il motore di gioco rimane invariato.
@@ -65,11 +65,18 @@ Apri **Storico → ＋ Importa JSON nello storico**, seleziona uno o più file `
 
 Il comando **Ripristina da JSON** è distinto e continua a **sostituire** tutto il database. Prima dell'importazione è consigliato scaricare un backup completo come ulteriore precauzione.
 
+## Novità v1.1.0 — statistiche per ID giocatore
+
+- **Nuova partita**: ogni giocatore si sceglie dall'elenco dei profili registrati (nome · `#CODICE`, il codice deriva dall'ID) oppure con *+ Nuovo giocatore*. Gli omonimi sono ammessi; creare un nuovo profilo con un nome già esistente richiede conferma.
+- **Unisci profili** (*Statistiche → Gestisci profilo*): sposta partite e turni di un profilo su un altro; l'ID unito resta come alias, così i backup successivi che lo contengono confluiscono nel profilo giusto. Non è consentito unire due giocatori che hanno giocato nella stessa partita.
+- **Filtri statistiche** per modalità (301/501) e uscita (Double-out/Straight-out). Il foglio Excel *Statistiche* contiene una riga per giocatore per ogni combinazione giocata, più il totale (*Tutte*).
+- **Schema JSON v2**: `players[].aliases` (elenco ID uniti), nomi non più univoci, ID dei turni UUID (prima `partita:n`, che si ripeteva dopo *Annulla turno*). I backup v1 vengono letti e il database locale viene migrato automaticamente, senza perdita di dati.
+
 ## 5. Storico Excel e backup
 
 **Excel `.xlsx`**: file con fogli `Giocatori`, `Partite`, `Turni`, `Tiri`, `Statistiche`. L'esportatore è un modulo JavaScript standalone (`js/export.js`) che crea un vero file **OOXML/XLSX**, con un contenitore ZIP non compresso e celle di testo come stringhe; non necessita di rete e non tratta i nomi come formule.
 
-**Backup completo `.json`**: esportazione di tutte le tabelle di IndexedDB. **JSON selezionate**: esporta esclusivamente partite scelte, loro turni e giocatori partecipanti, mantenendo `schemaVersion: 1` e un formato ripristinabile. Il ripristino controlla l'integrità dell'intero storico (giocatori, sequenza tiri, punteggi e vincitore) **prima** di sostituire i dati; un backup incompatibile/non coerente viene respinto. **Ripristino = sostituzione**, non fusione. La dimensione di importazione massima gestita dall'interfaccia è 25 MB.
+**Backup completo `.json`**: esportazione di tutte le tabelle di IndexedDB. **JSON selezionate**: esporta esclusivamente partite scelte, loro turni e giocatori partecipanti, in formato `schemaVersion: 2` ripristinabile. Il ripristino controlla l'integrità dell'intero storico (giocatori, sequenza tiri, punteggi e vincitore) **prima** di sostituire i dati; un backup incompatibile/non coerente viene respinto. **Ripristino = sostituzione**, non fusione. La dimensione di importazione massima gestita dall'interfaccia è 25 MB.
 
 Lo storage locale non è garantito per sempre: eliminare dati sito, navigare in incognito, cambiare browser/origin o disinstallare la PWA può far sparire lo storico. Usa **Proteggi memoria locale** (quando supportato dal browser) e salva regolarmente un backup JSON su altro supporto. Il pulsante non annulla la necessità di un backup.
 
@@ -124,7 +131,7 @@ Il workbook di test è stato verificato durante lo sviluppo anche con `openpyxl`
 
 ## 9. Manutenzione e aggiornamenti
 
-La cache statica è identificata dalla costante `CACHE` in `sw.js`: se cambi i file distribuiti, modifica la versione della cache per forzare l'aggiornamento. **Non cancellare IndexedDB** durante un aggiornamento. Per esportare/ripristinare file JSON il campo `schemaVersion` è attualmente `1`: qualunque modifica incompatibile richiederà una migrazione.
+La cache statica è identificata dalla costante `CACHE` in `sw.js`: se cambi i file distribuiti, modifica la versione della cache per forzare l'aggiornamento. **Non cancellare IndexedDB** durante un aggiornamento. I JSON esportati hanno `schemaVersion: 2`; l'app legge anche i backup `1`. Qualunque modifica incompatibile richiederà una nuova migrazione.
 
 ## Funzioni di selezione introdotte nella v1.0.1
 

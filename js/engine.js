@@ -1,5 +1,5 @@
 /** Motore puro 301/501: nessuna dipendenza dal DOM o dal database. */
-export const APP_VERSION = '1.0.2';
+export const APP_VERSION = '1.1.0';
 export const MAX_PLAYERS = 8;
 export const MODE_SCORES = [301, 501];
 export const CHECKOUTS = ['straight', 'double'];
@@ -70,13 +70,49 @@ export function evaluateTurn(startScore, inputs, checkout) {
   };
 }
 
-export function computeStats(data, matchFilter = null) {
+/** Codice breve leggibile derivato dall'ID: distingue gli omonimi a video. */
+export function playerCode(id) {
+  const clean = String(id ?? '').replace(/[^0-9a-z]/gi, '').toUpperCase();
+  return clean.slice(-4).padStart(4, '0');
+}
+
+/** Normalizza il filtro statistiche: stringa = ID partita (compatibilità), oppure oggetto. */
+export function normalizeStatsFilter(filter) {
+  if (filter == null) return {};
+  if (typeof filter === 'string') return { matchId: filter };
+  const out = {};
+  if (filter.matchId) out.matchId = filter.matchId;
+  if (filter.initialScore != null && filter.initialScore !== 'all') {
+    const score = Number(filter.initialScore);
+    if (!MODE_SCORES.includes(score)) throw new Error('Filtro modalità non valido.');
+    out.initialScore = score;
+  }
+  if (filter.checkout != null && filter.checkout !== 'all') {
+    if (!CHECKOUTS.includes(filter.checkout)) throw new Error('Filtro chiusura non valido.');
+    out.checkout = filter.checkout;
+  }
+  return out;
+}
+
+export function matchPasses(match, filter) {
+  const f = normalizeStatsFilter(filter);
+  return (!f.matchId || match.id === f.matchId) &&
+    (!f.initialScore || match.initialScore === f.initialScore) &&
+    (!f.checkout || match.checkout === f.checkout);
+}
+
+/**
+ * Statistiche per ID giocatore (mai per nome: gli omonimi restano distinti).
+ * filter: null, ID partita (stringa) oppure {matchId, initialScore: 301|501|'all', checkout: 'double'|'straight'|'all'}.
+ */
+export function computeStats(data, filter = null) {
+  const f = normalizeStatsFilter(filter);
   const players = new Map(data.players.map(p => [p.id, {
-    id: p.id, name: p.name, played: 0, wins: 0, turns: 0, darts: 0,
+    id: p.id, name: p.name, code: playerCode(p.id), played: 0, wins: 0, turns: 0, darts: 0,
     totalCredited: 0, totalRaw: 0, busts: 0, bestTurn: 0,
     visits100: 0, visits140: 0, visits180: 0,
   }]));
-  const matches = data.matches.filter(m => m.status === 'completed' && (!matchFilter || m.id === matchFilter));
+  const matches = data.matches.filter(m => m.status === 'completed' && matchPasses(m, f));
   const ids = new Set(matches.map(m => m.id));
   for (const match of matches) {
     for (const pid of match.playerIds) {
@@ -104,5 +140,5 @@ export function computeStats(data, matchFilter = null) {
     winRate: s.played ? 100 * s.wins / s.played : 0,
     averageVisit: s.turns ? s.totalCredited / s.turns : 0,
     average3: s.darts ? 3 * s.totalCredited / s.darts : 0,
-  })).sort((a,b) => b.wins - a.wins || b.average3 - a.average3 || a.name.localeCompare(b.name, 'it'));
+  })).sort((a,b) => b.wins - a.wins || b.average3 - a.average3 || a.name.localeCompare(b.name, 'it') || a.id.localeCompare(b.id));
 }

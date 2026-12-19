@@ -1,8 +1,11 @@
 import { CHECKOUTS, MODE_SCORES, MAX_PLAYERS, evaluateTurn, normalizeDart } from './engine.js';
-import { mergeValidatedArchives } from './merge.js';
+import { mergeValidatedArchives, mergePlayerProfiles } from './merge.js';
 
 const NAME = 'darts-score-tracker-v1';
-const VERSION = 1;
+const VERSION = 2;
+/** Versione del formato JSON prodotto; in lettura si accettano anche i backup v1. */
+export const SCHEMA_VERSION = 2;
+export const SUPPORTED_SCHEMAS = [1, 2];
 let dbPromise;
 const requestResult = request => new Promise((resolve, reject) => {
   request.onsuccess = () => resolve(request.result);
@@ -24,13 +27,23 @@ export function validName(name) {
 export function openDb() {
   if (!dbPromise) dbPromise = new Promise((resolve, reject) => {
     const request = indexedDB.open(NAME, VERSION);
-    request.onupgradeneeded = () => {
+    request.onupgradeneeded = event => {
       const db = request.result;
       if (!db.objectStoreNames.contains('players')) db.createObjectStore('players', { keyPath: 'id' });
       if (!db.objectStoreNames.contains('matches')) db.createObjectStore('matches', { keyPath: 'id' });
       if (!db.objectStoreNames.contains('turns')) {
         const store = db.createObjectStore('turns', { keyPath: 'id' });
         store.createIndex('matchId', 'matchId', { unique: false });
+      }
+      // v1 -> v2: ogni giocatore riceve l'elenco alias (ID di profili uniti). Nessun dato rimosso.
+      if (event.oldVersion >= 1 && event.oldVersion < 2) {
+        const cursorRequest = request.transaction.objectStore('players').openCursor();
+        cursorRequest.onsuccess = () => {
+          const cursor = cursorRequest.result;
+          if (!cursor) return;
+          if (!Array.isArray(cursor.value.aliases)) cursor.update({ ...cursor.value, aliases: [] });
+          cursor.continue();
+        };
       }
     };
     request.onsuccess = () => resolve(request.result);
@@ -52,26 +65,31 @@ export async function getAllData() {
 export async function createMatch(config) {
   const score = Number(config.initialScore);
   if (!MODE_SCORES.includes(score) || !CHECKOUTS.includes(config.checkout)) throw new Error('Modalità non valida.');
-  if (!Array.isArray(config.names) || config.names.length < 1 || config.names.length > MAX_PLAYERS) {
+  const entries = Array.isArray(config.players) ? config.players
+    : Array.isArray(config.names) ? config.names.map(name => ({ name })) : null;
+  if (!entries || entries.length < 1 || entries.length > MAX_PLAYERS) {
     throw new Error('Servono da 1 a 8 giocatori.');
   }
-  const names = config.names.map(validName);
-  const lower = names.map(n => n.toLocaleLowerCase('it'));
-  if (new Set(lower).size !== names.length) throw new Error('I giocatori della stessa partita devono essere diversi.');
+  const wanted = entries.map(e => e && typeof e.id === 'string' && e.id ? { id: e.id } : { name: validName(e?.name) });
+  const chosenIds = wanted.filter(e => e.id).map(e => e.id);
+  if (new Set(chosenIds).size !== chosenIds.length) throw new Error('Lo stesso giocatore è stato scelto due volte.');
   const db = await openDb();
   const tx = db.transaction(['players','matches'], 'readwrite');
   const playersStore = tx.objectStore('players');
   const matchesStore = tx.objectStore('matches');
   const all = await requestResult(playersStore.getAll());
+  const byId = new Map(all.map(p => [p.id, p]));
   const selected = [];
-  for (const name of names) {
-    let player = all.find(p => p.name.toLocaleLowerCase('it') === name.toLocaleLowerCase('it'));
-    if (!player) {
-      player = { id: uid(), name, createdAt: now() };
+  for (const entry of wanted) {
+    if (entry.id) {
+      // Profilo esistente scelto per ID: gli omonimi restano distinti.
+      if (!byId.has(entry.id)) { tx.abort(); throw new Error('Giocatore non trovato: aggiorna la pagina.'); }
+      selected.push(entry.id);
+    } else {
+      const player = { id: uid(), name: entry.name, createdAt: now(), aliases: [] };
       playersStore.put(player);
-      all.push(player);
+      selected.push(player.id);
     }
-    selected.push(player.id);
   }
   const match = {
     id: uid(), initialScore: score, checkout: config.checkout,
@@ -124,7 +142,7 @@ export async function commitTurn(matchId, expectedTurnCounter, draft) {
     if (!result.complete) throw new Error('Inserisci tutti e tre i tiri, salvo bust o vittoria.');
   } catch (error) { tx.abort(); throw error; }
   const turn = {
-    id: `${match.id}:${match.turnCounter+1}`, matchId: match.id,
+    id: uid(), matchId: match.id,
     playerId, sequence: match.turnCounter+1, createdAt: now(),
     startScore, endScore: result.remainingScore,
     rawPoints: result.rawPoints, creditedPoints: result.creditedPoints,
@@ -153,15 +171,16 @@ export async function undoLastTurn(matchId) {
     tx.abort(); throw new Error('Non ci sono turni da annullare.');
   }
   const ts = tx.objectStore('turns');
-  const id = `${matchId}:${match.turnCounter}`;
-  const turn = await requestResult(ts.get(id));
+  // Ricerca per sequenza: gli ID dei turni sono UUID (v2) o "partita:n" (archivi v1).
+  const matchTurns = await requestResult(ts.index('matchId').getAll(matchId));
+  const turn = matchTurns.find(t => t.sequence === match.turnCounter);
   if (!turn) { tx.abort(); throw new Error('Dati del turno non trovati.'); }
   match.scores[turn.playerId] = turn.startScore;
   match.currentPlayerIndex = match.playerIds.indexOf(turn.playerId);
   match.turnCounter -= 1;
   match.status = 'in_progress'; match.winnerId = null; match.endedAt = null;
   match.pendingDraft = [null,null,null];
-  ts.delete(id); store.put(match);
+  ts.delete(turn.id); store.put(match);
   await transactionDone(tx);
   return turn;
 }
@@ -174,16 +193,16 @@ export async function renamePlayer(id, name) {
   const all = await requestResult(store.getAll());
   const current = all.find(p => p.id === id);
   if (!current) { tx.abort(); throw new Error('Giocatore non trovato.'); }
-  if (all.some(p => p.id !== id && p.name.toLocaleLowerCase('it') === name.toLocaleLowerCase('it'))) {
-    tx.abort(); throw new Error('Esiste già un giocatore con questo nome.');
-  }
   store.put({...current,name});
   await transactionDone(tx);
 }
 
 /** Valida e normalizza backup; viene RICALCOLATA ogni partita, mai fiducia nei punteggi importati. */
 export function validateBackup(raw) {
-  if (!raw || raw.app !== 'Darts Score Tracker' || raw.schemaVersion !== 1 ||
+  if (raw && raw.app === 'Darts Score Tracker' && Number.isInteger(raw.schemaVersion) && raw.schemaVersion > SCHEMA_VERSION) {
+    throw new Error('Backup creato da una versione più recente dell’app: aggiorna la pagina e riprova.');
+  }
+  if (!raw || raw.app !== 'Darts Score Tracker' || !SUPPORTED_SCHEMAS.includes(raw.schemaVersion) ||
       !Array.isArray(raw.players) || !Array.isArray(raw.matches) || !Array.isArray(raw.turns)) {
     throw new Error('Backup JSON non riconosciuto o versione incompatibile.');
   }
@@ -194,12 +213,14 @@ export function validateBackup(raw) {
   const iso = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
   const players = raw.players.map(p => {
     if (!p || !id(p.id) || !iso(p.createdAt)) throw new Error('Anagrafica giocatore non valida.');
-    return {id:p.id,name:validName(p.name),createdAt:p.createdAt};
+    const aliases = p.aliases == null ? [] : p.aliases;
+    if (!Array.isArray(aliases) || aliases.length > 1000 || !aliases.every(id)) throw new Error('Alias giocatore non validi.');
+    return {id:p.id,name:validName(p.name),createdAt:p.createdAt,aliases:[...new Set(aliases)].filter(a=>a!==p.id)};
   });
-  if (new Set(players.map(p=>p.id)).size !== players.length ||
-      new Set(players.map(p=>p.name.toLocaleLowerCase('it'))).size !== players.length) {
-    throw new Error('ID o nomi giocatori duplicati nel backup.');
-  }
+  // Gli omonimi sono ammessi: l'identità è l'ID. ID e alias devono però essere univoci.
+  if (new Set(players.map(p=>p.id)).size !== players.length) throw new Error('ID giocatori duplicati nel backup.');
+  const allKeys = players.flatMap(p => [p.id, ...p.aliases]);
+  if (new Set(allKeys).size !== allKeys.length) throw new Error('Alias giocatore in conflitto nel backup.');
   const pids = new Set(players.map(p=>p.id));
   const matches = raw.matches.map(m => {
     if (!m || !id(m.id) || !MODE_SCORES.includes(m.initialScore) || !CHECKOUTS.includes(m.checkout) ||
@@ -240,7 +261,7 @@ export function validateBackup(raw) {
     const scores = Object.fromEntries(m.playerIds.map(pid=>[pid,m.initialScore]));
     let index = 0, winner = null;
     for (const [i,t] of gameTurns.entries()) {
-      if (t.sequence !== i+1 || t.id !== `${m.id}:${i+1}` || t.playerId !== m.playerIds[index] || winner) {
+      if (t.sequence !== i+1 || t.playerId !== m.playerIds[index] || winner) {
         throw new Error('Ordine dei turni alterato.');
       }
       const result = evaluateTurn(scores[t.playerId],t.darts,m.checkout);
@@ -287,7 +308,7 @@ export function prepareArchiveMerge(current, rawBackups) {
   });
   const merged=mergeValidatedArchives(current,validated);
   // Validazione completa anche DOPO la riconciliazione degli ID dei giocatori.
-  const safe=validateBackup({app:'Darts Score Tracker',schemaVersion:1,...merged.data});
+  const safe=validateBackup({app:'Darts Score Tracker',schemaVersion:SCHEMA_VERSION,...merged.data});
   return {data:safe,summary:merged.summary};
 }
 
@@ -306,11 +327,14 @@ export async function importBackups(rawBackups) {
     const [players,matches,turns]=await Promise.all(['players','matches','turns']
       .map(kind=>requestResult(tx.objectStore(kind).getAll())));
     const {data,summary}=mergeValidatedArchives({players,matches,turns},validated);
-    validateBackup({app:'Darts Score Tracker',schemaVersion:1,...data});
-    const existingPlayers=new Set(players.map(x=>x.id));
+    validateBackup({app:'Darts Score Tracker',schemaVersion:SCHEMA_VERSION,...data});
+    const existingPlayers=new Map(players.map(x=>[x.id,JSON.stringify(x.aliases||[])]));
     const existingMatches=new Map(matches.map(x=>[x.id,x]));
     const existingTurns=new Set(turns.map(x=>x.id));
-    for (const player of data.players) if (!existingPlayers.has(player.id)) tx.objectStore('players').add(player);
+    for (const player of data.players) {
+      if (!existingPlayers.has(player.id)) tx.objectStore('players').add(player);
+      else if (existingPlayers.get(player.id)!==JSON.stringify(player.aliases)) tx.objectStore('players').put(player);
+    }
     for (const match of data.matches) {
       const previous=existingMatches.get(match.id);
       if (!previous) tx.objectStore('matches').add(match);
@@ -321,6 +345,30 @@ export async function importBackups(rawBackups) {
     return summary;
   } catch(error) {
     try {tx.abort();} catch { /* La transazione potrebbe essere già terminata. */ }
+    await done.catch(()=>{});
+    throw error;
+  }
+}
+
+/** Unisce il profilo sourceId in targetId in un'unica transazione (vedi mergePlayerProfiles). */
+export async function mergePlayers(targetId, sourceId) {
+  const db=await openDb();
+  const tx=db.transaction(['players','matches','turns'],'readwrite');
+  const done=transactionDone(tx);
+  try {
+    const [players,matches,turns]=await Promise.all(['players','matches','turns']
+      .map(kind=>requestResult(tx.objectStore(kind).getAll())));
+    const {data,summary}=mergePlayerProfiles({players,matches,turns},targetId,sourceId);
+    validateBackup({app:'Darts Score Tracker',schemaVersion:SCHEMA_VERSION,...data});
+    const ps=tx.objectStore('players'), ms=tx.objectStore('matches'), ts=tx.objectStore('turns');
+    ps.delete(sourceId);
+    ps.put(data.players.find(p=>p.id===targetId));
+    for (const m of data.matches) if (m.playerIds.includes(targetId)) ms.put(m);
+    for (const t of data.turns) if (t.playerId===targetId) ts.put(t);
+    await done;
+    return summary;
+  } catch(error) {
+    try {tx.abort();} catch { /* già terminata */ }
     await done.catch(()=>{});
     throw error;
   }
